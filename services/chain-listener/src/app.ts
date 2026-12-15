@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { SIGNATURE_HEADER, verifySignature } from './signature';
 import { ChainStore, createStore, findAccountByWallet } from './store';
 
 export interface SettlementEvent {
@@ -16,10 +17,23 @@ export interface ChainListenerConfig {
   minConfirmations: number;
 }
 
-const DEFAULT_CONFIG: ChainListenerConfig = {
-  webhookSecret: process.env.SETTLEMENT_WEBHOOK_SECRET ?? 'whsec_demo_local_only',
-  minConfirmations: 12,
-};
+const DEV_WEBHOOK_SECRET = 'whsec_demo_local_only';
+const DEV_ENVIRONMENTS = new Set(['development', 'test']);
+
+/**
+ * Outside NODE_ENV=development|test the service refuses to start without
+ * SETTLEMENT_WEBHOOK_SECRET; the demo fallback secret is for local use only.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): ChainListenerConfig {
+  let webhookSecret = env.SETTLEMENT_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    if (!DEV_ENVIRONMENTS.has(env.NODE_ENV ?? '')) {
+      throw new Error('SETTLEMENT_WEBHOOK_SECRET must be set (fallback secret is only allowed when NODE_ENV is development or test)');
+    }
+    webhookSecret = DEV_WEBHOOK_SECRET;
+  }
+  return { webhookSecret, minConfirmations: 12 };
+}
 
 const SUPPORTED_CHAINS = new Set(['ethereum', 'base', 'solana']);
 
@@ -36,7 +50,10 @@ function parseEvent(body: unknown): SettlementEvent | string {
   return e as SettlementEvent;
 }
 
-export function createApp(store: ChainStore = createStore(), config: ChainListenerConfig = DEFAULT_CONFIG) {
+export function createApp(store: ChainStore = createStore(), config: ChainListenerConfig = loadConfig()) {
+  if (!config.webhookSecret) {
+    throw new Error('webhookSecret must be a non-empty string');
+  }
   const app = express();
   app.use(
     express.json({
@@ -51,6 +68,11 @@ export function createApp(store: ChainStore = createStore(), config: ChainListen
   // Settlement events are pushed by the on-chain relayer once a USDC transfer
   // into a customer deposit wallet reaches finality.
   app.post('/v1/webhooks/settlement', (req: Request, res: Response) => {
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+    if (!verifySignature(rawBody, req.get(SIGNATURE_HEADER), config.webhookSecret)) {
+      return res.status(401).json({ error: 'invalid_signature' });
+    }
+
     const event = parseEvent(req.body);
     if (typeof event === 'string') {
       return res.status(400).json({ error: event });
