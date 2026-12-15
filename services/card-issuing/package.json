@@ -1,0 +1,13 @@
+{
+  "name": "@rain/card-issuing",
+  "version": "0.1.0",
+  "private": true,
+  "main": "src/app.ts",
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "test": "jest"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
