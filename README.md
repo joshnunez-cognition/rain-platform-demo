@@ -61,8 +61,12 @@ Run a service locally:
 ```bash
 npm run start:card-issuing
 npm run start:partner-gateway
-npm run start:chain-listener
+NODE_ENV=development npm run start:chain-listener
 ```
+
+`chain-listener` refuses to start unless `SETTLEMENT_WEBHOOK_SECRET` is set; with `NODE_ENV=development` (or `test`)
+it falls back to the demo secret `whsec_demo_local_only`. Relayer requests must carry `x-rain-signature`: the hex
+HMAC-SHA256 of the raw request body keyed with that secret.
 
 ## Tests
 
