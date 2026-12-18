@@ -17,11 +17,22 @@ export interface CardIssuingConfig {
   /** Simulated latency for ledger I/O and the fraud check. */
   latencyMs: number;
   fraudScorer?: (authorization: FraudScoringInput) => Promise<void>;
+  /** Authorizations strictly below this amount (in cents) may fail open on fraud-vendor timeout. */
+  fraudTimeoutFailOpenMaxAmountCents: number;
+  /** Max timeout fail-open approvals allowed per card within `fraudTimeoutFailOpenWindowMs`. */
+  fraudTimeoutFailOpenCapPerCard: number;
+  /** Sliding window length (ms) for the per-card timeout fail-open velocity cap. */
+  fraudTimeoutFailOpenWindowMs: number;
+  /** Clock used for velocity-window tracking. */
+  now?: () => number;
 }
 
 const DEFAULT_CONFIG: CardIssuingConfig = {
   processorToken: process.env.PROCESSOR_TOKEN ?? 'proc_demo_local_only',
   latencyMs: 5,
+  fraudTimeoutFailOpenMaxAmountCents: 5_000,
+  fraudTimeoutFailOpenCapPerCard: 5,
+  fraudTimeoutFailOpenWindowMs: 60 * 60 * 1_000,
 };
 
 function requireProcessor(token: string) {
@@ -54,6 +65,25 @@ export function createApp(store: CardStore = createStore(), overrides: Partial<C
   const declinesByReason: Partial<Record<DeclineReason, number>> = {};
   let approvedCount = 0;
   let declinedCount = 0;
+  const now = config.now ?? Date.now;
+  const timeoutFailOpenTimestamps = new Map<string, number[]>();
+
+  function canFailOpenOnFraudTimeout(cardId: string, amountCents: number): boolean {
+    if (amountCents >= config.fraudTimeoutFailOpenMaxAmountCents) return false;
+    if (config.fraudTimeoutFailOpenCapPerCard <= 0) return false;
+
+    const currentTime = now();
+    const cutoff = currentTime - config.fraudTimeoutFailOpenWindowMs;
+    const recent = (timeoutFailOpenTimestamps.get(cardId) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= config.fraudTimeoutFailOpenCapPerCard) {
+      timeoutFailOpenTimestamps.set(cardId, recent);
+      return false;
+    }
+
+    recent.push(currentTime);
+    timeoutFailOpenTimestamps.set(cardId, recent);
+    return true;
+  }
   const app = express();
   app.use(express.json());
 
@@ -92,7 +122,9 @@ export function createApp(store: CardStore = createStore(), overrides: Partial<C
       await scoreFraud({ authorizationId, cardId: card.id, amountCents, merchant });
     } catch (err) {
       if (!(err instanceof FraudVendorTimeoutError)) throw err;
-      return decline('fraud_vendor_timeout');
+      if (!canFailOpenOnFraudTimeout(card.id, amountCents)) {
+        return decline('fraud_vendor_timeout');
+      }
     }
 
     const entry = await ledger.debit({
