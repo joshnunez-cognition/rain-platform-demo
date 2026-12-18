@@ -115,18 +115,142 @@ describe('card-issuing', () => {
       expect(store.ledger).toHaveLength(0);
     });
 
-    it('declines without debiting when fraud scoring times out on a small purchase', async () => {
-      const body = { authorizationId: 'auth_timeout', cardId: 'card_4242', amountCents: 499, merchant: 'Coffee' };
-      const fraudScorer = jest.fn().mockRejectedValue(new FraudVendorTimeoutError('Fraud vendor timed out'));
-      app = createApp(store, { processorToken: TOKEN, latencyMs: 0, fraudScorer });
+    describe('fraud-vendor timeout fallback', () => {
+      it('fails open and debits when fraud scoring times out below $50 (4999 cents)', async () => {
+        const body = { authorizationId: 'auth_timeout_under', cardId: 'card_4242', amountCents: 4_999, merchant: 'Coffee' };
+        const fraudScorer = jest.fn().mockRejectedValue(new FraudVendorTimeoutError('Fraud vendor timed out'));
+        app = createApp(store, { processorToken: TOKEN, latencyMs: 0, fraudScorer });
 
-      const res = await authorize(body);
+        const res = await authorize(body);
 
-      expect(fraudScorer).toHaveBeenCalledWith(body);
-      expect(res.status).toBe(402);
-      expect(res.body).toEqual({ authorizationId: body.authorizationId, status: 'declined', reason: 'fraud_vendor_timeout' });
-      expect(store.accounts.get('acct_1001')!.balanceCents).toBe(1_000_000);
-      expect(store.ledger).toHaveLength(0);
+        expect(fraudScorer).toHaveBeenCalledWith(body);
+        expect(res.status).toBe(200);
+        expect(res.body).toMatchObject({ authorizationId: body.authorizationId, status: 'approved', amountCents: 4_999 });
+        expect(res.body.ledgerEntryId).toMatch(/^le_/);
+        expect(store.accounts.get('acct_1001')!.balanceCents).toBe(995_001);
+        expect(store.ledger).toHaveLength(1);
+      });
+
+      it('declines without debiting when fraud scoring times out at or above $50 (5000 cents)', async () => {
+        const fraudScorer = jest.fn().mockRejectedValue(new FraudVendorTimeoutError('Fraud vendor timed out'));
+        app = createApp(store, { processorToken: TOKEN, latencyMs: 0, fraudScorer, fraudTimeoutFailOpenCapPerCard: 1 });
+
+        const atLimit = await authorize({
+          authorizationId: 'auth_timeout_5000',
+          cardId: 'card_4242',
+          amountCents: 5_000,
+          merchant: 'Grocery',
+        });
+        expect(atLimit.status).toBe(402);
+        expect(atLimit.body).toEqual({
+          authorizationId: 'auth_timeout_5000',
+          status: 'declined',
+          reason: 'fraud_vendor_timeout',
+        });
+
+        const aboveLimit = await authorize({
+          authorizationId: 'auth_timeout_5001',
+          cardId: 'card_4242',
+          amountCents: 5_001,
+          merchant: 'Grocery',
+        });
+        expect(aboveLimit.status).toBe(402);
+        expect(aboveLimit.body.reason).toBe('fraud_vendor_timeout');
+        expect(store.accounts.get('acct_1001')!.balanceCents).toBe(1_000_000);
+        expect(store.ledger).toHaveLength(0);
+
+        // Declined >=$50 timeouts do not consume the card's fail-open velocity cap.
+        const small = await authorize({
+          authorizationId: 'auth_timeout_small',
+          cardId: 'card_4242',
+          amountCents: 499,
+          merchant: 'Coffee',
+        });
+        expect(small.status).toBe(200);
+      });
+
+      it('enforces the per-card velocity cap and resets after the window expires', async () => {
+        let currentTime = 1_000_000;
+        store.cards.set('card_9999', {
+          id: 'card_9999',
+          accountId: 'acct_1001',
+          last4: '9999',
+          status: 'active',
+          dailyLimitCents: 100_000,
+        });
+        const fraudScorer = jest.fn().mockRejectedValue(new FraudVendorTimeoutError('Fraud vendor timed out'));
+        app = createApp(store, {
+          processorToken: TOKEN,
+          latencyMs: 0,
+          fraudScorer,
+          fraudTimeoutFailOpenCapPerCard: 2,
+          fraudTimeoutFailOpenWindowMs: 60_000,
+          now: () => currentTime,
+        });
+
+        const first = await authorize({ authorizationId: 'auth_cap_1', cardId: 'card_4242', amountCents: 500, merchant: 'Cafe' });
+        const second = await authorize({ authorizationId: 'auth_cap_2', cardId: 'card_4242', amountCents: 500, merchant: 'Cafe' });
+        const third = await authorize({ authorizationId: 'auth_cap_3', cardId: 'card_4242', amountCents: 500, merchant: 'Cafe' });
+
+        expect(first.status).toBe(200);
+        expect(second.status).toBe(200);
+        expect(third.status).toBe(402);
+        expect(third.body).toEqual({
+          authorizationId: 'auth_cap_3',
+          status: 'declined',
+          reason: 'fraud_vendor_timeout',
+        });
+        expect(store.ledger).toHaveLength(2);
+
+        // Cap is isolated per card.
+        const otherCard = await authorize({ authorizationId: 'auth_other_card', cardId: 'card_9999', amountCents: 500, merchant: 'Cafe' });
+        expect(otherCard.status).toBe(200);
+
+        // Once the window elapses, card_4242 can fail open again.
+        currentTime += 60_000;
+        const afterWindow = await authorize({ authorizationId: 'auth_cap_4', cardId: 'card_4242', amountCents: 500, merchant: 'Cafe' });
+        expect(afterWindow.status).toBe(200);
+      });
+
+      it('declines all timeouts when the cap override is set to 0', async () => {
+        const fraudScorer = jest.fn().mockRejectedValue(new FraudVendorTimeoutError('Fraud vendor timed out'));
+        app = createApp(store, {
+          processorToken: TOKEN,
+          latencyMs: 0,
+          fraudScorer,
+          fraudTimeoutFailOpenCapPerCard: 0,
+        });
+
+        const res = await authorize({ authorizationId: 'auth_cap_zero', cardId: 'card_4242', amountCents: 100, merchant: 'Cafe' });
+        expect(res.status).toBe(402);
+        expect(res.body.reason).toBe('fraud_vendor_timeout');
+        expect(store.ledger).toHaveLength(0);
+      });
+
+      it('allows up to the default cap of 5 fail-opens per card and declines the 6th', async () => {
+        const fraudScorer = jest.fn().mockRejectedValue(new FraudVendorTimeoutError('Fraud vendor timed out'));
+        app = createApp(store, { processorToken: TOKEN, latencyMs: 0, fraudScorer });
+
+        for (let i = 1; i <= 5; i++) {
+          const res = await authorize({
+            authorizationId: `auth_default_cap_${i}`,
+            cardId: 'card_4242',
+            amountCents: 200,
+            merchant: 'Cafe',
+          });
+          expect(res.status).toBe(200);
+        }
+
+        const sixth = await authorize({
+          authorizationId: 'auth_default_cap_6',
+          cardId: 'card_4242',
+          amountCents: 200,
+          merchant: 'Cafe',
+        });
+        expect(sixth.status).toBe(402);
+        expect(sixth.body.reason).toBe('fraud_vendor_timeout');
+        expect(store.ledger).toHaveLength(5);
+      });
     });
 
     it('declines once sequential spend would exceed the daily limit', async () => {
@@ -188,8 +312,8 @@ describe('card-issuing', () => {
       });
     });
 
-    it('replays a fraud-vendor timeout and counts it only once', async () => {
-      const body = { authorizationId: 'auth_timeout_retry', cardId: 'card_4242', amountCents: 499, merchant: 'Coffee' };
+    it('replays a declined fraud-vendor timeout and counts it only once', async () => {
+      const body = { authorizationId: 'auth_timeout_retry', cardId: 'card_4242', amountCents: 5_000, merchant: 'Coffee' };
       const fraudScorer = jest.fn().mockRejectedValueOnce(new FraudVendorTimeoutError('Fraud vendor timed out'));
       app = createApp(store, { processorToken: TOKEN, latencyMs: 0, fraudScorer });
 
