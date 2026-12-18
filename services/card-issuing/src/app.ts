@@ -3,10 +3,20 @@ import { timingSafeEqual } from 'crypto';
 import { ioDelay, Ledger } from './ledger';
 import { CardStore, createStore } from './store';
 
+interface FraudScoringInput {
+  authorizationId: string;
+  cardId: string;
+  amountCents: number;
+  merchant: string;
+}
+
+export class FraudVendorTimeoutError extends Error {}
+
 export interface CardIssuingConfig {
   processorToken: string;
   /** Simulated latency for ledger I/O and the fraud check. */
   latencyMs: number;
+  fraudScorer?: (authorization: FraudScoringInput) => Promise<void>;
 }
 
 const DEFAULT_CONFIG: CardIssuingConfig = {
@@ -28,6 +38,7 @@ function requireProcessor(token: string) {
 export function createApp(store: CardStore = createStore(), overrides: Partial<CardIssuingConfig> = {}) {
   const config = { ...DEFAULT_CONFIG, ...overrides };
   const ledger = new Ledger(store, config.latencyMs);
+  const scoreFraud = config.fraudScorer ?? (() => ioDelay(config.latencyMs));
   const app = express();
   app.use(express.json());
 
@@ -67,7 +78,12 @@ export function createApp(store: CardStore = createStore(), overrides: Partial<C
       }
 
       // Fraud/risk scoring call to the external vendor.
-      await ioDelay(config.latencyMs);
+      try {
+        await scoreFraud({ authorizationId, cardId: card.id, amountCents, merchant });
+      } catch (err) {
+        if (!(err instanceof FraudVendorTimeoutError)) throw err;
+        return res.status(402).json({ authorizationId, status: 'declined', reason: 'fraud_vendor_timeout' });
+      }
 
       const entry = await ledger.debit({
         accountId: card.accountId,

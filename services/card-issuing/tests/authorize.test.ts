@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { createApp } from '../src/app';
+import { createApp, FraudVendorTimeoutError } from '../src/app';
 import { CardStore, createStore } from '../src/store';
 
 const TOKEN = 'proc_test_token';
@@ -58,6 +58,20 @@ describe('card-issuing', () => {
 
       expect(res.status).toBe(402);
       expect(res.body).toEqual({ authorizationId: 'auth_big', status: 'declined', reason: 'daily_limit_exceeded' });
+      expect(store.accounts.get('acct_1001')!.balanceCents).toBe(1_000_000);
+      expect(store.ledger).toHaveLength(0);
+    });
+
+    it('declines without debiting when fraud scoring times out on a small purchase', async () => {
+      const body = { authorizationId: 'auth_timeout', cardId: 'card_4242', amountCents: 499, merchant: 'Coffee' };
+      const fraudScorer = jest.fn().mockRejectedValue(new FraudVendorTimeoutError('Fraud vendor timed out'));
+      app = createApp(store, { processorToken: TOKEN, latencyMs: 0, fraudScorer });
+
+      const res = await authorize(body);
+
+      expect(fraudScorer).toHaveBeenCalledWith(body);
+      expect(res.status).toBe(402);
+      expect(res.body).toEqual({ authorizationId: body.authorizationId, status: 'declined', reason: 'fraud_vendor_timeout' });
       expect(store.accounts.get('acct_1001')!.balanceCents).toBe(1_000_000);
       expect(store.ledger).toHaveLength(0);
     });
