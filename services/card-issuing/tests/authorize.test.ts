@@ -312,8 +312,8 @@ describe('card-issuing', () => {
       });
     });
 
-    it('replays a fraud-vendor timeout and counts it only once', async () => {
-      const body = { authorizationId: 'auth_timeout_retry', cardId: 'card_4242', amountCents: 499, merchant: 'Coffee' };
+    it('replays a declined fraud-vendor timeout and counts it only once', async () => {
+      const body = { authorizationId: 'auth_timeout_retry', cardId: 'card_4242', amountCents: 5_000, merchant: 'Coffee' };
       const fraudScorer = jest.fn().mockRejectedValueOnce(new FraudVendorTimeoutError('Fraud vendor timed out'));
       app = createApp(store, { processorToken: TOKEN, latencyMs: 0, fraudScorer });
 
