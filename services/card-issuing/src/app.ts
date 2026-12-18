@@ -1,7 +1,7 @@
 import express, { NextFunction, Request, Response } from 'express';
 import { timingSafeEqual } from 'crypto';
 import { ioDelay, Ledger } from './ledger';
-import { CardStore, createStore } from './store';
+import { Card, CardStore, createStore } from './store';
 
 interface FraudScoringInput {
   authorizationId: string;
@@ -35,10 +35,25 @@ function requireProcessor(token: string) {
   };
 }
 
+type DeclineReason = 'card_inactive' | 'daily_limit_exceeded' | 'insufficient_funds' | 'fraud_vendor_timeout';
+type AuthorizationDecision =
+  | {
+      statusCode: 200;
+      body: { authorizationId: string; status: 'approved'; ledgerEntryId: string; amountCents: number };
+    }
+  | {
+      statusCode: 402;
+      body: { authorizationId: string; status: 'declined'; reason: DeclineReason };
+    };
+
 export function createApp(store: CardStore = createStore(), overrides: Partial<CardIssuingConfig> = {}) {
   const config = { ...DEFAULT_CONFIG, ...overrides };
   const ledger = new Ledger(store, config.latencyMs);
   const scoreFraud = config.fraudScorer ?? (() => ioDelay(config.latencyMs));
+  const authorizations = new Map<string, Promise<AuthorizationDecision>>();
+  const declinesByReason: Partial<Record<DeclineReason, number>> = {};
+  let approvedCount = 0;
+  let declinedCount = 0;
   const app = express();
   app.use(express.json());
 
@@ -47,6 +62,53 @@ export function createApp(store: CardStore = createStore(), overrides: Partial<C
   const v1 = express.Router();
   v1.use(requireProcessor(config.processorToken));
 
+  async function decideAuthorization(
+    authorizationId: string,
+    card: Card,
+    amountCents: number,
+    merchant: string,
+  ): Promise<AuthorizationDecision> {
+    const decline = (reason: DeclineReason): AuthorizationDecision => ({
+      statusCode: 402,
+      body: { authorizationId, status: 'declined', reason },
+    });
+
+    if (card.status !== 'active') {
+      return decline('card_inactive');
+    }
+
+    const dailySpend = await ledger.getDailySpend(card.id);
+    if (dailySpend + amountCents > card.dailyLimitCents) {
+      return decline('daily_limit_exceeded');
+    }
+
+    const balance = await ledger.getBalance(card.accountId);
+    if (balance < amountCents) {
+      return decline('insufficient_funds');
+    }
+
+    // Fraud/risk scoring call to the external vendor.
+    try {
+      await scoreFraud({ authorizationId, cardId: card.id, amountCents, merchant });
+    } catch (err) {
+      if (!(err instanceof FraudVendorTimeoutError)) throw err;
+      return decline('fraud_vendor_timeout');
+    }
+
+    const entry = await ledger.debit({
+      accountId: card.accountId,
+      cardId: card.id,
+      authorizationId,
+      amountCents,
+      merchant,
+    });
+
+    return {
+      statusCode: 200,
+      body: { authorizationId, status: 'approved', ledgerEntryId: entry.id, amountCents },
+    };
+  }
+
   // Real-time authorization request forwarded by the card processor.
   v1.post('/cards/authorize', async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -54,54 +116,54 @@ export function createApp(store: CardStore = createStore(), overrides: Partial<C
       if (typeof authorizationId !== 'string' || !authorizationId) {
         return res.status(400).json({ error: 'invalid_authorization_id' });
       }
-      if (!Number.isInteger(amountCents) || amountCents <= 0) {
-        return res.status(400).json({ error: 'invalid_amount' });
-      }
-      if (typeof merchant !== 'string' || !merchant) {
-        return res.status(400).json({ error: 'invalid_merchant' });
+      let decision = authorizations.get(authorizationId);
+      if (!decision) {
+        if (!Number.isInteger(amountCents) || amountCents <= 0) {
+          return res.status(400).json({ error: 'invalid_amount' });
+        }
+        if (typeof merchant !== 'string' || !merchant) {
+          return res.status(400).json({ error: 'invalid_merchant' });
+        }
+
+        const card = store.cards.get(cardId);
+        if (!card) return res.status(404).json({ error: 'card_not_found' });
+
+        decision = decideAuthorization(authorizationId, card, amountCents, merchant).then(
+          (result) => {
+            if (result.statusCode === 200) {
+              approvedCount++;
+            } else {
+              declinedCount++;
+              const { reason } = result.body;
+              declinesByReason[reason] = (declinesByReason[reason] ?? 0) + 1;
+            }
+            return result;
+          },
+          (err) => {
+            authorizations.delete(authorizationId);
+            throw err;
+          },
+        );
+        authorizations.set(authorizationId, decision);
       }
 
-      const card = store.cards.get(cardId);
-      if (!card) return res.status(404).json({ error: 'card_not_found' });
-      if (card.status !== 'active') {
-        return res.status(402).json({ authorizationId, status: 'declined', reason: 'card_inactive' });
-      }
-
-      const dailySpend = await ledger.getDailySpend(card.id);
-      if (dailySpend + amountCents > card.dailyLimitCents) {
-        return res.status(402).json({ authorizationId, status: 'declined', reason: 'daily_limit_exceeded' });
-      }
-
-      const balance = await ledger.getBalance(card.accountId);
-      if (balance < amountCents) {
-        return res.status(402).json({ authorizationId, status: 'declined', reason: 'insufficient_funds' });
-      }
-
-      // Fraud/risk scoring call to the external vendor.
-      try {
-        await scoreFraud({ authorizationId, cardId: card.id, amountCents, merchant });
-      } catch (err) {
-        if (!(err instanceof FraudVendorTimeoutError)) throw err;
-        return res.status(402).json({ authorizationId, status: 'declined', reason: 'fraud_vendor_timeout' });
-      }
-
-      const entry = await ledger.debit({
-        accountId: card.accountId,
-        cardId: card.id,
-        authorizationId,
-        amountCents,
-        merchant,
-      });
-
-      return res.status(200).json({
-        authorizationId,
-        status: 'approved',
-        ledgerEntryId: entry.id,
-        amountCents,
-      });
+      const { statusCode, body } = await decision;
+      return res.status(statusCode).json(body);
     } catch (err) {
       return next(err);
     }
+  });
+
+  v1.get('/metrics/cloud9', (_req, res) => {
+    const totalAuthorizations = approvedCount + declinedCount;
+    return res.json({
+      totalAuthorizations,
+      approvedCount,
+      declinedCount,
+      approvalRatePct: totalAuthorizations === 0 ? 0 : (approvedCount / totalAuthorizations) * 100,
+      targetApprovalRatePct: 98,
+      declinesByReason,
+    });
   });
 
   v1.get('/cards/:cardId/spend', async (req: Request, res: Response) => {
