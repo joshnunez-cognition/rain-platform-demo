@@ -9,6 +9,7 @@
   "scripts": {
     "test": "jest",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "cloud9:card-replay": "tsx services/card-issuing/scripts/cloud9-card-replay.ts",
     "start:card-issuing": "tsx services/card-issuing/src/server.ts",
     "start:partner-gateway": "tsx services/partner-gateway/src/server.ts",
     "start:chain-listener": "tsx services/chain-listener/src/server.ts"
