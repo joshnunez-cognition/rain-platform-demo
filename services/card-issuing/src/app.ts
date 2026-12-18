@@ -116,18 +116,18 @@ export function createApp(store: CardStore = createStore(), overrides: Partial<C
       if (typeof authorizationId !== 'string' || !authorizationId) {
         return res.status(400).json({ error: 'invalid_authorization_id' });
       }
+      if (!Number.isInteger(amountCents) || amountCents <= 0) {
+        return res.status(400).json({ error: 'invalid_amount' });
+      }
+      if (typeof merchant !== 'string' || !merchant) {
+        return res.status(400).json({ error: 'invalid_merchant' });
+      }
+
+      const card = store.cards.get(cardId);
+      if (!card) return res.status(404).json({ error: 'card_not_found' });
+
       let decision = authorizations.get(authorizationId);
       if (!decision) {
-        if (!Number.isInteger(amountCents) || amountCents <= 0) {
-          return res.status(400).json({ error: 'invalid_amount' });
-        }
-        if (typeof merchant !== 'string' || !merchant) {
-          return res.status(400).json({ error: 'invalid_merchant' });
-        }
-
-        const card = store.cards.get(cardId);
-        if (!card) return res.status(404).json({ error: 'card_not_found' });
-
         decision = decideAuthorization(authorizationId, card, amountCents, merchant).then(
           (result) => {
             if (result.statusCode === 200) {

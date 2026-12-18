@@ -63,6 +63,22 @@ describe('card-issuing', () => {
       expect(store.ledger).toHaveLength(1);
     });
 
+    it.each([
+      [{ amountCents: 0 }, 400, 'invalid_amount'],
+      [{ merchant: '' }, 400, 'invalid_merchant'],
+      [{ cardId: 'card_nope' }, 404, 'card_not_found'],
+    ])('rejects invalid retry payload %p even when its ID has a decision', async (overrides, status, error) => {
+      const body = { authorizationId: 'auth_invalid_retry', cardId: 'card_4242', amountCents: 100, merchant: 'Gas' };
+      const original = await authorize(body);
+      expect(original.status).toBe(200);
+
+      const retry = await authorize({ ...body, ...overrides });
+      expect(retry.status).toBe(status);
+      expect(retry.body).toEqual({ error });
+      expect(store.accounts.get('acct_1001')!.balanceCents).toBe(999_900);
+      expect(store.ledger).toHaveLength(1);
+    });
+
     it('replays the original decline even after the card becomes active', async () => {
       const body = { authorizationId: 'auth_declined', cardId: 'card_0005', amountCents: 100, merchant: 'Gas' };
       const original = await authorize(body);
