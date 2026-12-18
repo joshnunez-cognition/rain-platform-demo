@@ -11,11 +11,19 @@ export interface CreditEntry {
   accountId: string;
   amountMicroUsdc: number;
   creditedAt: string;
+  latencyMs?: number;
+}
+
+interface SettlementReceipt {
+  status: 'credited';
+  accountId: string;
+  balanceMicroUsdc: number;
 }
 
 export interface ChainStore {
   accounts: Map<string, Account>;
   credits: CreditEntry[];
+  settlementReceipts: Map<string, SettlementReceipt>;
 }
 
 export const SEED_ACCOUNTS: Account[] = [
@@ -35,6 +43,7 @@ export function createStore(seed: Account[] = SEED_ACCOUNTS): ChainStore {
   return {
     accounts: new Map(seed.map((a) => [a.id, { ...a }])),
     credits: [],
+    settlementReceipts: new Map(),
   };
 }
 
